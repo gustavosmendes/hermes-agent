@@ -321,10 +321,12 @@ for (const poll of sentPolls) {
   messageStore.remember(poll);
 }
 
-function keepSentPoll(id) {
-  const poll = messageStore.get(id);
-  if (!poll) return;
-  sentPolls = [...sentPolls.filter(kept => kept.key.id !== id), { key: poll.key, message: poll.message }]
+// Stored from the payload, not from Baileys' sent message: that one is a protobuf whose toJSON turns
+// the message secret into base64 text, which no longer decrypts a vote once read back.
+function keepSentPoll(sent, payload) {
+  const message = pollCreationMessageFromPayload(payload);
+  if (!sent?.key?.id || !message) return;
+  sentPolls = [...sentPolls.filter(kept => kept.key.id !== sent.key.id), { key: sent.key, message }]
     .slice(-SENT_POLLS_KEPT);
   const staged = `${SENT_POLLS_FILE}.tmp`;
   writeFileSync(staged, JSON.stringify(sentPolls, BufferJSON.replacer));
@@ -1206,7 +1208,7 @@ app.post('/send-poll', async (req, res) => {
     const sent = await sendWithTimeout(chatId, payload);
     trackSentMessageId(sent);
     rememberSentMessage(sent, payload);
-    keepSentPoll(sent?.key?.id);
+    keepSentPoll(sent, payload);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
