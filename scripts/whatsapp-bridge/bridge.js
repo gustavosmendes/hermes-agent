@@ -366,7 +366,10 @@ function enqueuePollUpdateEvent({ key, voteId, voterId, voterName, update, selec
     }
     return;
   }
-  const chosenText = selectedOptions.length ? selectedOptions.join(', ') : `[Poll update${pollId ? `: ${pollId}` : ''}]`;
+  // A decrypted vote with no option is the voter taking the vote back.
+  const removed = !selectedOptions.length && update?.pollUpdates?.[0]?.vote?.selectedOptions?.length === 0;
+  const chosenText = selectedOptions.length ? selectedOptions.join(', ')
+    : removed ? '[Vote removed]' : `[Poll update${pollId ? `: ${pollId}` : ''}]`;
   const dedupeId = `poll:${pollId}:${voteId || senderId}:${selectedOptions.join('|')}`;
   if (recentlyProcessedPollUpdates.has(dedupeId)) return;
   recentlyProcessedPollUpdates.remember(dedupeId);
