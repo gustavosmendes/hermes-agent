@@ -348,13 +348,11 @@ function logPollUpdateDiagnostic({ sourcePath, pollId, pollCreation, pollUpdates
   } catch {}
 }
 
-function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
+// voterId and voterName are the vote's own sender. The poll's key names its creator, the bot for a poll
+// Hermes sent, so crediting the vote from it made every group vote arrive as the bot's own message.
+function enqueuePollUpdateEvent({ key, voteId, voterId, voterName, update, selectedOptions, aggregation }) {
   const chatId = normalizeWhatsAppId(key?.remoteJid || update?.pollUpdates?.[0]?.pollUpdateMessageKey?.remoteJid || '');
-  const senderId = normalizeWhatsAppId(
-    key?.participant
-    || update?.pollUpdates?.[0]?.pollUpdateMessageKey?.participant
-    || chatId
-  );
+  const senderId = normalizeWhatsAppId(voterId || chatId);
   const pollId = key?.id
     || update?.pollUpdates?.[0]?.pollCreationMessageKey?.id
     || update?.pollUpdates?.[0]?.pollUpdateMessageKey?.id
@@ -369,14 +367,22 @@ function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
     return;
   }
   const chosenText = selectedOptions.length ? selectedOptions.join(', ') : `[Poll update${pollId ? `: ${pollId}` : ''}]`;
-  const dedupeId = `poll:${pollId}:${senderId}:${selectedOptions.join('|')}`;
+  const dedupeId = `poll:${pollId}:${voteId || senderId}:${selectedOptions.join('|')}`;
   if (recentlyProcessedPollUpdates.has(dedupeId)) return;
   recentlyProcessedPollUpdates.remember(dedupeId);
+  // Every surfaced vote answers a poll Hermes sent: quote its question as a reply to the bot,
+  // so the agent knows which of its polls the vote settles.
+  const pollContent = getMessageContent(messageStore.get(pollId));
+  const poll = pollContent.pollCreationMessage || pollContent.pollCreationMessageV2 || pollContent.pollCreationMessageV3;
+  const botIds = Array.from(new Set([
+    normalizeWhatsAppId(sock?.user?.id),
+    normalizeWhatsAppId(sock?.user?.lid),
+  ].filter(Boolean)));
   const event = {
     messageId: `${pollId || 'poll'}:update:${Date.now()}`,
     chatId,
     senderId,
-    senderName: senderId.replace(/@.*/, ''),
+    senderName: voterName || senderId.replace(/@.*/, ''),
     chatName: chatId.replace(/@.*/, ''),
     isGroup: chatId.endsWith('@g.us'),
     body: chosenText,
@@ -395,11 +401,11 @@ function enqueuePollUpdateEvent({ key, update, selectedOptions, aggregation }) {
     mediaUrls: [],
     mentionedIds: [],
     quotedMessageId: pollId,
-    quotedParticipant: '',
+    quotedParticipant: botIds[0] || '',
     quotedRemoteJid: chatId,
-    quotedText: '',
+    quotedText: poll?.name || '',
     hasQuotedMessage: !!pollId,
-    botIds: [],
+    botIds,
     timestamp: Math.floor(Date.now() / 1000),
   };
   messageQueue.push(event);
@@ -632,7 +638,14 @@ async function startSocket() {
         selectedOptions,
         aggregation,
       });
-      enqueuePollUpdateEvent({ key, update: { ...update, pollUpdates }, selectedOptions, aggregation });
+      enqueuePollUpdateEvent({
+        key,
+        voteId: update.pollUpdates?.[0]?.pollUpdateMessageKey?.id,
+        voterId: update.pollUpdates?.[0]?.pollUpdateMessageKey?.participant,
+        update: { ...update, pollUpdates },
+        selectedOptions,
+        aggregation,
+      });
     }
   });
 
@@ -836,7 +849,10 @@ async function startSocket() {
           aggregation,
         });
         enqueuePollUpdateEvent({
-          key: { ...pollKey, remoteJid: pollKey.remoteJid || chatId, participant: pollKey.participant || senderId },
+          key: { ...pollKey, remoteJid: pollKey.remoteJid || chatId },
+          voteId: msg.key.id,
+          voterId: resolvedSenderId,
+          voterName: msg.pushName,
           update: { pollUpdates },
           selectedOptions,
           aggregation,
