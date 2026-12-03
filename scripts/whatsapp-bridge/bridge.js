@@ -19,12 +19,12 @@
  *   node bridge.js --port 3000 --session ~/.hermes/whatsapp/session
  */
 
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, DEFAULT_CONNECTION_CONFIG, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, DEFAULT_CONNECTION_CONFIG, fetchLatestBaileysVersion, fetchLatestWaWebVersion, downloadMediaMessage, getAggregateVotesInPollMessage, decryptPollVote, getKeyAuthor, jidNormalizedUser, BufferJSON } from '@whiskeysockets/baileys';
 import express from 'express';
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import path from 'path';
-import { mkdirSync, readFileSync, existsSync, readdirSync, unlinkSync } from 'fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync, readdirSync, unlinkSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { randomBytes, createHash } from 'crypto';
 import { execFileSync } from 'child_process';
@@ -308,6 +308,28 @@ const messageStore = createBoundedMessageStore(512);
 // uncaptioned photo/video/document/voice note can still surface the original
 // file — see createQuotedMediaCache's doc comment in bridge_helpers.js.
 const quotedMediaCache = createQuotedMediaCache(512);
+
+// Polls Hermes sent, kept on disk so a vote cast after a bridge restart still finds its poll:
+// the id lets the vote through and the stored message secret decrypts it.
+const SENT_POLLS_FILE = path.join(SESSION_DIR, 'sent-polls.json');
+const SENT_POLLS_KEPT = 64;
+let sentPolls = existsSync(SENT_POLLS_FILE)
+  ? JSON.parse(readFileSync(SENT_POLLS_FILE, 'utf8'), BufferJSON.reviver)
+  : [];
+for (const poll of sentPolls) {
+  rememberSentId(poll.key.id);
+  messageStore.remember(poll);
+}
+
+function keepSentPoll(id) {
+  const poll = messageStore.get(id);
+  if (!poll) return;
+  sentPolls = [...sentPolls.filter(kept => kept.key.id !== id), { key: poll.key, message: poll.message }]
+    .slice(-SENT_POLLS_KEPT);
+  const staged = `${SENT_POLLS_FILE}.tmp`;
+  writeFileSync(staged, JSON.stringify(sentPolls, BufferJSON.replacer));
+  renameSync(staged, SENT_POLLS_FILE);
+}
 
 function normalizePollUpdateOptions(aggregation, pollUpdateMessage, meId) {
   const selected = [];
@@ -1184,6 +1206,7 @@ app.post('/send-poll', async (req, res) => {
     const sent = await sendWithTimeout(chatId, payload);
     trackSentMessageId(sent);
     rememberSentMessage(sent, payload);
+    keepSentPoll(sent?.key?.id);
     res.json({ success: true, messageId: sent?.key?.id });
   } catch (err) {
     res.status(400).json({ error: err.message });
