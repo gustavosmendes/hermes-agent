@@ -1367,10 +1367,20 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             tasks = self.__dict__.setdefault("_background_tasks", set())  # object.__new__ fixtures lack it
             tasks.add(receipt)
             receipt.add_done_callback(tasks.discard)
-            if event.message_type == MessageType.TEXT:
+            if event.message_type in (MessageType.TEXT, MessageType.PHOTO):
                 self._enqueue_text_event(event)
             else:
                 await self.handle_message(event)
+
+    # WhatsApp sends each photo of a batch as its own message, seconds apart (a field visit's sheet
+    # pages and record cover): a batch holding a photo waits this long after the last arrival so one
+    # turn reads them together, instead of a turn for the first photo and another for the rest.
+    _PHOTO_BATCH_QUIET_S = 15.0
+
+    def _text_batch_delay_for(self, pending: Optional[MessageEvent]) -> float:
+        if pending is not None and pending.media_urls:
+            return self._PHOTO_BATCH_QUIET_S
+        return super()._text_batch_delay_for(pending)
 
     def _may_transcribe_at_gate(self, data: dict[str, Any]) -> bool:
         """A group ``ptt`` the spoken-wake-word gate may transcribe (opt-in ``voice_mention_patterns``)."""
