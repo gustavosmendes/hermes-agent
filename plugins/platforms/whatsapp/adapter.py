@@ -1256,13 +1256,31 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         payload: dict[str, Any] = {"chatId": to_whatsapp_jid(chat_id), "question": question, "options": list(options or []), "selectableCount": selectable_count}
         return await self._post_bridge_message("send-poll", payload, timeout=30)
 
+    prefers_plain_clarify_poll = True
+
+    @staticmethod
+    def _poll_options(clean_choices: list[str]) -> list[str]:
+        """Strip the first option's '(Recommended)' presentation suffix for native polls when safe."""
+        from tools.clarify_tool import strip_recommended
+        options = list(clean_choices)
+        if len(options) >= 2:
+            bare = strip_recommended(options[0])
+            if bare and bare != options[0]:
+                if bare not in options[1:]:
+                    options[0] = bare
+        return options
+
     async def send_clarify(self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
                            metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Multiple-choice clarify as a native poll (the pick arrives as message text for the normal intercept); else text prompt."""
         clean_choices = [str(choice).strip() for choice in (choices or []) if str(choice).strip()]
         if 2 <= len(clean_choices) <= 12:
-            result = await self.send_poll(chat_id, str(question or "").strip(), clean_choices, selectable_count=1)
+            poll_question = str((metadata or {}).get("clarify_plain_question") or question or "").strip()
+            result = await self.send_poll(chat_id, poll_question, self._poll_options(clean_choices), selectable_count=1)
             if result.success:
+                if result.message_id:
+                    from approval.clarify_gateway import set_poll_id
+                    set_poll_id(clarify_id, result.message_id)
                 return result
             logger.warning("[%s] Native WhatsApp clarify poll failed; falling back to text: %s", self.name, result.error)
         return await super().send_clarify(chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id, session_key=session_key, metadata=metadata)

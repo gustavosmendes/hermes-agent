@@ -1,6 +1,6 @@
 import path from 'path';
 import { mkdirSync, writeFileSync } from 'fs';
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 import { format } from 'util';
 
 export const MIME_MAP = {
@@ -926,4 +926,31 @@ export function installConsoleStamps(target = console) {
 /** Machine-read JSON event lines bypass the console stamp so line parsers see bare JSON. */
 export function writeJsonLine(payload, stream = process.stdout) {
   stream.write(`${JSON.stringify(payload)}\n`);
+}
+
+export function normalizePollUpdateOptions(aggregation, pollUpdateMessage, pollCreation) {
+  const pollContent = getMessageContent(pollCreation);
+  const poll = pollContent.pollCreationMessage || pollContent.pollCreationMessageV2 || pollContent.pollCreationMessageV3;
+  const declaredUnknown = Boolean(poll && pollOptions(poll).includes('Unknown'));
+  const rawSelected = pollUpdateMessage?.vote?.selectedOptions || [];
+  const rawHashes = rawSelected
+    .map(opt => (Buffer.isBuffer(opt) || opt instanceof Uint8Array ? Buffer.from(opt).toString('hex') : ''))
+    .filter(Boolean);
+  const unknownHash = declaredUnknown ? createHash('sha256').update('Unknown').digest('hex') : '';
+
+  const selected = [];
+  for (const option of aggregation || []) {
+    if ((option.voters || []).length === 0 || !option.name) continue;
+    if (option.name === 'Unknown') {
+      if (!declaredUnknown) continue;
+      if (rawSelected.length > 0 && !rawHashes.includes(unknownHash)) continue;
+    }
+    selected.push(option.name);
+  }
+  if (selected.length > 0) return selected;
+
+  // Fallback for already-decrypted pollUpdateMessage payloads where Baileys did
+  // not have the creation message available. This may only yield hashes, but
+  // keeping them in metadata is still better than dropping the vote entirely.
+  return rawSelected.map(option => String(option)).filter(Boolean);
 }

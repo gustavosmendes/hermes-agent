@@ -29,6 +29,8 @@ class _ClarifyEntry:
     awaiting_text: bool = False  # set when user picked "Other" or clarify is open-ended
     # Who may answer it from a chat (``gateway.approval_actor.clarify_refusal``).
     authority: Optional[dict] = None
+    # Native poll message id (when rendered as a WhatsApp poll), so votes on older polls never hijack this prompt.
+    poll_id: Optional[str] = None
 
 
 _lock = threading.RLock()
@@ -137,11 +139,23 @@ def get_pending_for_session(session_key: str, *, include_choice_prompts: bool = 
         return None
 
 
-def _match_label(text: str, choices: list[str]) -> Optional[str]:
+def _match_label(text: str, choices: list[str], *, exact_case_first: bool = False) -> Optional[str]:
     """Stripped choice text matching ``text`` case-insensitively, ignoring the '(Recommended)'
-    suffix the first choice carries by the time it reaches adapters; None if no match."""
+    suffix the first choice carries by the time it reaches adapters; None if no match.
+    With ``exact_case_first=True`` (native poll votes), prefer exact label matches before
+    stripped or case-folded ones so options like ["A", "a"] or ["Sim (Recommended)", "Sim"]
+    resolve unambiguously."""
     from tools.clarify_tool import strip_recommended
-    wanted = strip_recommended(text).casefold()
+    raw = str(text).strip()
+    if exact_case_first:
+        for choice in choices:
+            if (stripped := str(choice).strip()) == raw:
+                return stripped
+        for choice in choices:
+            stripped = str(choice).strip()
+            if strip_recommended(stripped) == raw:
+                return stripped
+    wanted = strip_recommended(raw).casefold()
     for choice in choices:
         if strip_recommended(str(choice)).casefold() == wanted:
             return str(choice).strip()
@@ -181,17 +195,46 @@ def _selection_attempt_tokens(text: str, choices: Optional[list[str]] = None) ->
     return tokens if all(t.isdigit() or len(t.split()) <= max_words for t in tokens) else None
 
 
-def _coerce_text_response_detailed(entry: _ClarifyEntry, response: str) -> tuple[Optional[str], Optional[str]]:
-    """Map a typed reply to ``(value, None)`` or ``(None, reason)``: ``"invalid_selection"``
-    (selection-shaped but out of range/unrecognised — keep the clarify armed for a retry) or
-    ``"prose"`` (free text on a native choice prompt — the gateway may cancel and route normally
-    so a redirect-to-steer path cannot deadlock behind the waiting tool). Open-ended entries and
-    ``awaiting_text`` accept any text; numeric picks and exact labels always resolve; multi-select
-    returns a JSON array string (decoded tool-side); one bad token rejects the whole reply."""
+def _coerce_selected_options(entry: _ClarifyEntry, selected_options: list[str]) -> Optional[str]:
+    """Resolve native poll ``selectedOptions`` strictly by option label (never by 1-based numeric index)."""
+    choices = entry.choices or []
+    cleaned = [str(opt).strip() for opt in selected_options if str(opt).strip()]
+    if not choices or not cleaned:
+        return None
+    if entry.multi_select:
+        matched: list[str] = []
+        for opt in cleaned:
+            label = _match_label(opt, choices, exact_case_first=True)
+            if label is None:
+                return None
+            if label not in matched:
+                matched.append(label)
+        return json.dumps(matched, ensure_ascii=False) if matched else None
+    return _match_label(cleaned[0], choices, exact_case_first=True) if len(cleaned) == 1 else None
+
+
+def _coerce_text_response_detailed(
+    entry: _ClarifyEntry,
+    response: str,
+    *,
+    selected_options: Optional[list[str]] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Map a typed reply or native poll selection to ``(value, None)`` or ``(None, reason)``:
+    ``"invalid_selection"`` (selection-shaped but out of range/unrecognised — keep the clarify
+    armed for a retry) or ``"prose"`` (free text on a native choice prompt — the gateway may cancel
+    and route normally so a redirect-to-steer path cannot deadlock behind the waiting tool).
+    Open-ended entries and ``awaiting_text`` accept any text; numeric picks and exact labels always
+    resolve; multi-select returns a JSON array string (decoded tool-side); one bad token rejects
+    the whole reply."""
     text = str(response).strip()
     is_skip = text.casefold() == SKIP_WORD
     if not entry.choices:
         return (SKIPPED if is_skip else text), None
+    if selected_options:
+        coerced = _coerce_selected_options(entry, selected_options)
+        if coerced is not None:
+            return coerced, None
+        return None, "prose"
     if entry.multi_select:
         coerced = _coerce_multi_select_text(entry, text)
         selection_shaped = _selection_attempt_tokens(text, entry.choices) is not None
@@ -229,21 +272,42 @@ def _coerce_multi_select_text(entry: _ClarifyEntry, text: str) -> Optional[str]:
     return json.dumps(selected, ensure_ascii=False) if selected else None
 
 
-def attempt_text_response(clarify_id: str, response: str) -> str:
-    """Try to resolve the entry ``clarify_id`` names from typed text; returns a TEXT_* outcome. A
-    reply checked against one question (its requester) never settles another raised meanwhile."""
-    return _attempt_text_response(get_pending(clarify_id), response)
+def attempt_text_response(
+    clarify_id: str,
+    response: str,
+    *,
+    selected_options: Optional[list[str]] = None,
+) -> str:
+    """Try to resolve the entry ``clarify_id`` names from typed text (or native poll options);
+    returns a TEXT_* outcome. A reply checked against one question (its requester) never settles
+    another raised meanwhile."""
+    return _attempt_text_response(get_pending(clarify_id), response, selected_options=selected_options)
 
 
-def _attempt_text_response(entry: Optional[_ClarifyEntry], response: str) -> str:
+def _attempt_text_response(
+    entry: Optional[_ClarifyEntry],
+    response: str,
+    *,
+    selected_options: Optional[list[str]] = None,
+) -> str:
     if entry is None:
         return TEXT_NO_PENDING
-    coerced, reason = _coerce_text_response_detailed(entry, response)
+    coerced, reason = _coerce_text_response_detailed(entry, response, selected_options=selected_options)
     if coerced is None:
         return TEXT_REJECTED_SELECTION if reason == "invalid_selection" else TEXT_REJECTED_PROSE
     if resolve_gateway_clarify(entry.clarify_id, coerced):
         return TEXT_RESOLVED
     return TEXT_NO_PENDING  # lost a race with a button/callback resolution — no work left
+
+
+def set_poll_id(clarify_id: str, poll_id: str) -> bool:
+    """Record the native poll message id sent for ``clarify_id`` so votes on other polls do not settle it."""
+    with _lock:
+        entry = _entries.get(clarify_id)
+        if entry is not None and poll_id:
+            entry.poll_id = str(poll_id)
+            return True
+        return False
 
 
 def mark_awaiting_text(clarify_id: str) -> bool:

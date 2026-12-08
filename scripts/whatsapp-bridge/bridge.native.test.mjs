@@ -21,6 +21,7 @@ import {
   inboundReadReceiptKeys,
   mediaPayloadForFile,
   pollCreationMessageFromPayload,
+  normalizePollUpdateOptions,
   pollUpdateForAggregation,
 } from './bridge_helpers.js';
 
@@ -624,6 +625,61 @@ import {
   assert.equal(event.hasQuotedMessage, true);
   assert.equal(event.quotedText, 'Example appointment at 11:40');
   console.log('  ✓ nested envelopes: quote text resolves through both layers');
+}
+
+// -- normalizePollUpdateOptions literal Unknown ---------------------------
+{
+  const pollCreation = {
+    message: pollCreationMessageFromPayload(buildPollPayload({ question: 'Status?', options: ['Unknown', 'Known'] })),
+  };
+  const unknownHash = createHash('sha256').update('Unknown').digest();
+  const bogusHash = createHash('sha256').update('NotInPoll').digest();
+
+  assert.deepEqual(
+    normalizePollUpdateOptions(
+      [{ name: 'Unknown', voters: ['u1'] }],
+      { vote: { selectedOptions: [unknownHash] } },
+      pollCreation,
+    ),
+    ['Unknown'],
+  );
+  assert.deepEqual(
+    normalizePollUpdateOptions(
+      [{ name: 'Unknown', voters: ['u1'] }],
+      { vote: { selectedOptions: [bogusHash] } },
+      pollCreation,
+    ),
+    [String(bogusHash)],
+  );
+
+  const otherPoll = {
+    message: pollCreationMessageFromPayload(buildPollPayload({ question: 'Confirm?', options: ['Sim', 'Não'] })),
+  };
+  assert.deepEqual(
+    normalizePollUpdateOptions(
+      [{ name: 'Unknown', voters: ['u1'] }],
+      { vote: { selectedOptions: [bogusHash] } },
+      otherPoll,
+    ),
+    [String(bogusHash)],
+  );
+  assert.deepEqual(
+    normalizePollUpdateOptions(
+      [{ name: 'Unknown', voters: ['u1'] }],
+      { vote: { selectedOptions: [bogusHash] } },
+      null,
+    ),
+    [String(bogusHash)],
+  );
+  assert.deepEqual(
+    normalizePollUpdateOptions(
+      [{ name: 'Unknown', voters: ['u1'] }],
+      { vote: { selectedOptions: [Buffer.alloc(0)] } },
+      pollCreation,
+    ),
+    [],
+  );
+  console.log('  ✓ normalizePollUpdateOptions preserves literal Unknown only when declared and hash-matched');
 }
 
 console.log('\n✅ All WhatsApp native bridge helper tests passed.');

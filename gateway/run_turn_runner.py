@@ -705,7 +705,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         for index, entry in enumerate(questions):
             question = f"{entry['question']}{hint}"
             raw, answered = self._ask_clarify_question(
-                question, entry["choices"], bool(entry["multi_select"]), rearm=index == last)
+                question, entry["choices"], bool(entry["multi_select"]), rearm=index == last,
+                plain_question=entry["question"])
             if raw == CANCELLED:
                 reply["outcome"] = "cancelled"
                 break
@@ -719,7 +720,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             answers[entry["qid"]] = None if raw == SKIPPED else raw
         return reply
 
-    def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True) -> tuple[str, bool]:
+    def _ask_clarify_question(
+        self, question, choices, multi_select, rearm: bool = True, plain_question: Optional[str] = None,
+    ) -> tuple[str, bool]:
         """One card: register, send, wait, then retire it (no answer) or re-arm (answer).
         Returns ``(response, answered)``; the caller decides what "no answer" means."""
         from gateway.run_turn_runner_clarify_delivery import (
@@ -763,8 +766,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 flush(timeout=3.0)
         except Exception:
             logger.debug("Stream-consumer flush before clarify prompt failed", exc_info=True)
+        primary_kwargs = send_kwargs
+        if plain_question and getattr(type(ctx._status_adapter), "prefers_plain_clarify_poll", False):
+            primary_kwargs = {
+                **send_kwargs,
+                "metadata": {**(ctx._status_thread_metadata or {}), "clarify_plain_question": plain_question},
+            }
         fut = self._schedule(
-            self._send_shared_clarify(entry, **send_kwargs),
+            self._send_shared_clarify(entry, **primary_kwargs),
             "Clarify send failed to schedule",
         )
         # Boundary rule (see _approval_send_outcome): a send timeout is AMBIGUOUS — the card may

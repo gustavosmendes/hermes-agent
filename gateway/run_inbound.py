@@ -411,7 +411,24 @@ class GatewayInboundMixin(
             return None
         # Settle only the clarify the sender was checked against: transcription awaits, and the
         # session may hold another member's question by now. If ours is gone, this is a message.
-        _text_outcome = _clarify_mod.attempt_text_response(_pending_clarify.clarify_id, _raw_clarify_reply)
+        _wa_native = (event.metadata or {}).get("whatsapp_native") if isinstance(event.metadata, dict) else None
+        _poll_update = _wa_native.get("pollUpdate") if isinstance(_wa_native, dict) else None
+        _poll_id = str(_poll_update.get("pollId") or "").strip() if isinstance(_poll_update, dict) else ""
+        if _poll_id and _pending_clarify.poll_id and _poll_id != _pending_clarify.poll_id:
+            return None  # vote on an older poll must neither settle nor swallow the active prompt
+        _raw_selected = _poll_update.get("selectedOptions") if isinstance(_poll_update, dict) else None
+        _cleaned_selected = (
+            [str(o).strip() for o in _raw_selected if str(o).strip()]
+            if isinstance(_raw_selected, list)
+            else []
+        )
+        # Only use native selectedOptions when the inbound text is solely that poll vote (not batched with a follow-up correction).
+        _pure_poll_vote = bool(_cleaned_selected) and _raw_clarify_reply.strip() == ", ".join(_cleaned_selected)
+        _text_outcome = _clarify_mod.attempt_text_response(
+            _pending_clarify.clarify_id,
+            _raw_clarify_reply,
+            selected_options=_cleaned_selected if _pure_poll_vote else None,
+        )
         if _text_outcome == _clarify_mod.TEXT_RESOLVED:
             logger.info(
                 "Gateway intercepted clarify text response (session=%s, id=%s)",

@@ -54,6 +54,7 @@ import {
   inboundReadReceiptKeys,
   inferMediaType,
   mediaPayloadForFile,
+  normalizePollUpdateOptions,
   normalizeWhatsAppId,
   parseWaVersionOverride,
   pollCreationMessageFromPayload,
@@ -331,22 +332,6 @@ function keepSentPoll(sent, payload) {
   const staged = `${SENT_POLLS_FILE}.tmp`;
   writeFileSync(staged, JSON.stringify(sentPolls, BufferJSON.replacer));
   renameSync(staged, SENT_POLLS_FILE);
-}
-
-function normalizePollUpdateOptions(aggregation, pollUpdateMessage, meId) {
-  const selected = [];
-  for (const option of aggregation || []) {
-    if ((option.voters || []).length > 0 && option.name && option.name !== 'Unknown') {
-      selected.push(option.name);
-    }
-  }
-  if (selected.length > 0) return selected;
-
-  // Fallback for already-decrypted pollUpdateMessage payloads where Baileys did
-  // not have the creation message available. This may only yield hashes, but
-  // keeping them in metadata is still better than dropping the vote entirely.
-  const raw = pollUpdateMessage?.vote?.selectedOptions || [];
-  return raw.map(option => String(option)).filter(Boolean);
 }
 
 function pollAggregationSummary(aggregation) {
@@ -656,7 +641,7 @@ async function startSocket() {
       } catch (err) {
         console.warn('[bridge] failed to aggregate poll update:', err.message);
       }
-      const selectedOptions = normalizePollUpdateOptions(aggregation, pollUpdates?.[0]);
+      const selectedOptions = normalizePollUpdateOptions(aggregation, pollUpdates?.[0], pollCreation);
       logPollUpdateDiagnostic({
         sourcePath: 'messages.update',
         pollId: pollCreationId,
@@ -866,7 +851,7 @@ async function startSocket() {
         } catch (err) {
           console.warn('[bridge] failed to aggregate poll upsert:', err.message);
         }
-        const selectedOptions = normalizePollUpdateOptions(aggregation, pollUpdates[0]);
+        const selectedOptions = normalizePollUpdateOptions(aggregation, pollUpdates[0], pollCreation);
         logPollUpdateDiagnostic({
           sourcePath: 'messages.upsert',
           pollId: pollKey.id,
